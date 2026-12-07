@@ -6,6 +6,7 @@
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="theme-color" content="#ffffff">
+  <link rel="apple-touch-icon" href="apple-touch-icon.png">
   <title>排更助手</title>
 
   <script src="https://cdn.tailwindcss.com"></script>
@@ -143,9 +144,14 @@
   const CACHE_KEY = 'roster_cache_plain';
 
   const Utils = {
+    parseLocalDate: (str) => {
+      if (!str || !/^\d{4}-\d{2}-\d{2}$/.test(str)) return new Date(NaN);
+      const [y, m, d] = str.split('-').map(Number);
+      return new Date(y, m - 1, d);
+    },
     formatDate: (d) => { const y = d.getFullYear(), m = String(d.getMonth() + 1).padStart(2, '0'), day = String(d.getDate()).padStart(2, '0'); return `${y}-${m}-${day}`; },
-    getSunday: (dateStr) => { const d = new Date(dateStr); d.setDate(d.getDate() - d.getDay()); return Utils.formatDate(d); },
-    addDays: (dateStr, days) => { const d = new Date(dateStr); d.setDate(d.getDate() + days); return Utils.formatDate(d); },
+    getSunday: (dateStr) => { const d = Utils.parseLocalDate(dateStr); d.setDate(d.getDate() - d.getDay()); return Utils.formatDate(d); },
+    addDays: (dateStr, days) => { const d = Utils.parseLocalDate(dateStr); d.setDate(d.getDate() + days); return Utils.formatDate(d); },
     normalizeShifts: (rawShifts) => { if (!rawShifts) return []; return Array.isArray(rawShifts) ? rawShifts.filter(Boolean) : Object.values(rawShifts).filter(Boolean); },
     saveCache: (dataMap) => { try { localStorage.setItem(CACHE_KEY, JSON.stringify(dataMap)); } catch (e) {} },
     loadCache: () => { try { return JSON.parse(localStorage.getItem(CACHE_KEY)) || {}; } catch (e) { return {}; } }
@@ -155,49 +161,89 @@
     todayStr: Utils.formatDate(new Date()), daysMap: Utils.loadCache(), renderedWeeks: new Set(), focusedWeekStart: null,
     inputMode: 'LOCKED', activeDate: null, unlockedSaturdays: new Set(),
     db: null, auth: null, calRenderMonth: new Date(), statsYear: 'ALL',
-    isUnlocked: false
+    isUnlocked: false, listenersAttached: false
   };
   const MIN_SUNDAY = Utils.getSunday(CONFIG.SYSTEM_START_DATE);
 
-  // 明文同步管理器（保留防抖與離場秒存保底）
+  // 明文同步管理器（保留防抖、inFlight 保護與離場秒存保底）
   const SyncManager = {
-    dirtyDays: new Set(), syncTimer: null,
+    dirtyDays: new Set(), inFlightDays: new Set(), syncTimer: null, retryTimer: null,
     markDirty: (dateStr) => {
       SyncManager.dirtyDays.add(dateStr);
-      Utils.saveCache(STATE.daysMap); // 保底二：本地即時秒存
+      Utils.saveCache(STATE.daysMap);
       if (SyncManager.syncTimer) clearTimeout(SyncManager.syncTimer);
-      SyncManager.syncTimer = setTimeout(SyncManager.flush, 1000); // 條件 3：停頓 1 秒防抖推上雲端
+      SyncManager.syncTimer = setTimeout(SyncManager.flush, 1000);
     },
     flush: async () => {
       if (SyncManager.syncTimer) { clearTimeout(SyncManager.syncTimer); SyncManager.syncTimer = null; }
       if (SyncManager.dirtyDays.size === 0 || !STATE.isUnlocked || !STATE.db) return;
-      const updates = {}; const daysToSync = Array.from(SyncManager.dirtyDays); SyncManager.dirtyDays.clear();
+      const updates = {};
+      const daysToSync = Array.from(SyncManager.dirtyDays);
+      SyncManager.dirtyDays.clear();
+      daysToSync.forEach(d => SyncManager.inFlightDays.add(d));
       try {
         for (const dStr of daysToSync) {
-          const plainObj = STATE.daysMap[dStr] || { shifts: [] };
-          updates[`days/${dStr}`] = plainObj; // 純明文按日寫入
+          const raw = STATE.daysMap[dStr] || {};
+          updates[`days/${dStr}`] = {
+            isFullDayHoliday: Boolean(raw.isFullDayHoliday),
+            shifts: Utils.normalizeShifts(raw.shifts)
+          };
         }
         await update(ref(STATE.db, CONFIG.dbPath), updates);
+        daysToSync.forEach(d => SyncManager.inFlightDays.delete(d));
       } catch(e) {
         console.error("明文上傳失敗", e);
-        daysToSync.forEach(d => SyncManager.dirtyDays.add(d));
+        daysToSync.forEach(d => {
+          SyncManager.inFlightDays.delete(d);
+          SyncManager.dirtyDays.add(d);
+        });
+        if (!SyncManager.retryTimer) {
+          SyncManager.retryTimer = setTimeout(() => {
+            SyncManager.retryTimer = null;
+            SyncManager.flush();
+          }, 5000);
+        }
       }
     },
     initFirebase: () => {
       const app = initializeApp(CONFIG.firebaseBase);
       STATE.db = getDatabase(app, CONFIG.firebaseBase.databaseURL);
       STATE.auth = getAuth(app);
+    },
+    attachRealtimeListeners: () => {
+      if (STATE.listenersAttached || !STATE.db) return;
+      STATE.listenersAttached = true;
+
+      onValue(ref(STATE.db, '.info/connected'), (snap) => {
+        const el = document.getElementById('conn-status');
+        if (!STATE.isUnlocked || !el) return;
+        if (snap.val() === true) {
+          el.innerText = '🟢 已連線';
+          el.className = 'bg-green-50 text-green-600 px-1.5 py-0.5 rounded border border-green-200 text-[10px] font-bold';
+        } else {
+          el.innerText = '🟡 離線中';
+          el.className = 'bg-amber-50 text-amber-600 px-1.5 py-0.5 rounded border border-amber-200 text-[10px] font-bold';
+        }
+      });
 
       onValue(ref(STATE.db, CONFIG.dbPath), (snapshot) => {
         const payload = snapshot.val();
-        if (!payload || !payload.days) return;
+        const remoteDays = (payload && payload.days) ? payload.days : {};
 
-        // 背景合併遠端明文（不覆蓋本地正在編輯的 dirty 日子）
         let hasChanges = false;
-        for (const [dStr, dayObj] of Object.entries(payload.days)) {
-          if (SyncManager.dirtyDays.has(dStr)) continue;
+        for (const [dStr, dayObj] of Object.entries(remoteDays)) {
+          if (SyncManager.dirtyDays.has(dStr) || SyncManager.inFlightDays.has(dStr)) continue;
           if (JSON.stringify(STATE.daysMap[dStr]) !== JSON.stringify(dayObj)) {
             STATE.daysMap[dStr] = dayObj;
+            hasChanges = true;
+          }
+        }
+        // Prune keys deleted remotely (except locally dirty/in-flight days)
+        for (const localKey of Object.keys(STATE.daysMap)) {
+          if (!Object.prototype.hasOwnProperty.call(remoteDays, localKey) &&
+              !SyncManager.dirtyDays.has(localKey) &&
+              !SyncManager.inFlightDays.has(localKey)) {
+            delete STATE.daysMap[localKey];
             hasChanges = true;
           }
         }
@@ -205,6 +251,13 @@
           Utils.saveCache(STATE.daysMap);
           Engine.evaluateLockState();
           UI.refreshAllVisible();
+        }
+      }, (err) => {
+        console.error("Firebase 監聽錯誤:", err);
+        const el = document.getElementById('conn-status');
+        if (el) {
+          el.innerText = '🔴 權限/連線錯誤';
+          el.className = 'bg-red-50 text-red-600 px-1.5 py-0.5 rounded border border-red-200 text-[10px] font-bold';
         }
       });
     }
@@ -219,7 +272,7 @@
       html += `</div></div>`; weekDiv.innerHTML = html; STATE.renderedWeeks.add(sundayStr); return weekDiv;
     },
     generateDayHTML: (dateStr, dayIndex) => {
-      const dObj = new Date(dateStr), dayName = CONFIG.WEEK_DAYS[dayIndex], mdStr = `${dObj.getMonth()+1}/${dObj.getDate()}`;
+      const dObj = Utils.parseLocalDate(dateStr), dayName = CONFIG.WEEK_DAYS[dayIndex], mdStr = `${dObj.getMonth()+1}/${dObj.getDate()}`;
       const dayData = STATE.daysMap[dateStr] || { isFullDayHoliday: false, shifts: [] };
       const shifts = Utils.normalizeShifts(dayData.shifts), isActive = STATE.activeDate === dateStr;
       const todayTag = (dateStr === STATE.todayStr) ? `<div class="absolute -left-1 -top-1 bg-purple-600 text-white text-[9px] font-bold px-1 rounded-sm shadow-sm z-20">今日</div>` : '';
@@ -236,13 +289,13 @@
       for (let i = 0; i < 6; i++) {
         if (i === 2 || i === 4) slotsHTML += `<div class="shift-divider h-3/4"></div>`;
         const shift = shifts[i];
-        if (shift) { const bgClass = shift.status === 'LEAVE' ? 'bg-red-50 border-red-300 text-red-600 font-extrabold' : 'bg-eff6ff border-[#3b82f6] text-[#1e3a8a] font-bold'; slotsHTML += `<div onclick="Engine.toggleLeave(event, '${dateStr}', ${i})" class="flex-1 h-[42px] rounded border-[1.5px] ${bgClass} flex items-center justify-center text-lg cursor-pointer active:scale-90 transition-transform">${shift.staff}</div>`; } 
+        if (shift) { const bgClass = shift.status === 'LEAVE' ? 'bg-red-50 border-red-300 text-red-600 font-extrabold' : 'bg-[#eff6ff] border-[#3b82f6] text-[#1e3a8a] font-bold'; slotsHTML += `<div onclick="Engine.toggleLeave(event, '${dateStr}', ${i})" class="flex-1 h-[42px] rounded border-[1.5px] ${bgClass} flex items-center justify-center text-lg cursor-pointer active:scale-90 transition-transform">${shift.staff}</div>`; } 
         else slotsHTML += `<div class="flex-1 h-[42px] rounded slot-empty flex items-center justify-center text-lg"></div>`;
       }
       return `<div class="${rowWrapperClass} h-full min-h-[46px]" data-date="${dateStr}" onclick="Engine.setActiveDate('${dateStr}')">${labelBlock}<div class="flex-1 flex h-full gap-1 items-center px-1 ${slotsPointerClass}">${slotsHTML}</div></div>`;
     },
-    refreshAllVisible: () => { document.querySelectorAll('[data-date]').forEach(el => { if (el.dataset.date >= CONFIG.SYSTEM_START_DATE) el.outerHTML = UI.generateDayHTML(el.dataset.date, new Date(el.dataset.date).getDay()); }); UI.updateFooter(); },
-    silentRefreshDay: (dateStr) => { const dayEl = document.querySelector(`div[data-date="${dateStr}"]`); if (dayEl) dayEl.outerHTML = UI.generateDayHTML(dateStr, new Date(dateStr).getDay()); },
+    refreshAllVisible: () => { document.querySelectorAll('[data-date]').forEach(el => { if (el.dataset.date >= CONFIG.SYSTEM_START_DATE) el.outerHTML = UI.generateDayHTML(el.dataset.date, Utils.parseLocalDate(el.dataset.date).getDay()); }); UI.updateFooter(); },
+    silentRefreshDay: (dateStr) => { const dayEl = document.querySelector(`div[data-date="${dateStr}"]`); if (dayEl) dayEl.outerHTML = UI.generateDayHTML(dateStr, Utils.parseLocalDate(dateStr).getDay()); },
     updateFooter: () => {
       if (STATE.inputMode === 'LOCKED') { document.getElementById('lock-overlay').classList.remove('hidden'); document.getElementById('lock-msg-box').className = "bg-gray-800 text-white px-5 py-2.5 rounded-full font-bold shadow-lg flex items-center gap-2 mb-1"; document.getElementById('lock-icon').innerText = "🔒"; document.getElementById('lock-text').innerText = "本週已排滿鎖定"; document.getElementById('lock-subtext').classList.remove('hidden'); } 
       else if (STATE.inputMode === 'WAITING') { document.getElementById('lock-overlay').classList.remove('hidden'); document.getElementById('lock-msg-box').className = "bg-blue-100 border border-blue-300 text-blue-800 px-5 py-2.5 rounded-full font-bold shadow-lg flex items-center gap-2 mb-1"; document.getElementById('lock-icon').innerText = "👆"; document.getElementById('lock-text').innerText = "請點擊上方更表選擇日子"; document.getElementById('lock-subtext').classList.add('hidden'); } 
@@ -256,7 +309,7 @@
       });
     },
     updateHeader: (sundayStr) => {
-      const d1 = new Date(sundayStr), d2 = new Date(Utils.addDays(sundayStr, 6)); UI.headerDate.innerText = `${d1.getMonth()+1}/${d1.getDate()}(日) - ${d2.getMonth()+1}/${d2.getDate()}(六)`;
+      const d1 = Utils.parseLocalDate(sundayStr), d2 = Utils.parseLocalDate(Utils.addDays(sundayStr, 6)); UI.headerDate.innerText = `${d1.getMonth()+1}/${d1.getDate()}(日) - ${d2.getMonth()+1}/${d2.getDate()}(六)`;
       if (sundayStr <= MIN_SUNDAY) document.getElementById('prev-week').classList.add('opacity-30', 'pointer-events-none'); else document.getElementById('prev-week').classList.remove('opacity-30', 'pointer-events-none');
     }
   };
@@ -265,15 +318,16 @@
     timeout: null,
     init: () => { UI.container.addEventListener('scroll', () => { clearTimeout(ScrollEngine.timeout); ScrollEngine.timeout = setTimeout(ScrollEngine.onScrollEnd, 150); }); },
     onScrollEnd: () => {
-      let minDiff = Infinity, focused = null; Array.from(UI.container.children).forEach(page => { const diff = Math.abs(page.getBoundingClientRect().top); if (diff < minDiff) { minDiff = diff; focused = page.dataset.weekStart; } });
+      const containerTop = UI.container.getBoundingClientRect().top;
+      let minDiff = Infinity, focused = null; Array.from(UI.container.children).forEach(page => { const diff = Math.abs(page.getBoundingClientRect().top - containerTop); if (diff < minDiff) { minDiff = diff; focused = page.dataset.weekStart; } });
       if (focused && focused !== STATE.focusedWeekStart) { STATE.focusedWeekStart = focused; UI.updateHeader(focused); Engine.smartSetFocusWeekActiveDay(focused); Engine.evaluateLockState(); ScrollEngine.replenish(focused); }
     },
     replenish: (centerWeekStr) => {
       let oldScrollHeight = UI.container.scrollHeight, oldScrollTop = UI.container.scrollTop, prepended = false, topWeek = UI.container.firstElementChild.dataset.weekStart;
-      while (topWeek > MIN_SUNDAY && (new Date(centerWeekStr) - new Date(topWeek)) / 604800000 < 4) { const newWeek = Utils.addDays(topWeek, -7); UI.container.insertBefore(UI.createWeekNode(newWeek), UI.container.firstElementChild); topWeek = newWeek; prepended = true; }
+      while (topWeek > MIN_SUNDAY && (Utils.parseLocalDate(centerWeekStr) - Utils.parseLocalDate(topWeek)) / 604800000 < 4) { const newWeek = Utils.addDays(topWeek, -7); UI.container.insertBefore(UI.createWeekNode(newWeek), UI.container.firstElementChild); topWeek = newWeek; prepended = true; }
       if (prepended) { UI.container.classList.add('instant-scroll'); UI.container.scrollTop = oldScrollTop + (UI.container.scrollHeight - oldScrollHeight); setTimeout(() => UI.container.classList.remove('instant-scroll'), 50); }
       let bottomWeek = UI.container.lastElementChild.dataset.weekStart;
-      while ((new Date(bottomWeek) - new Date(centerWeekStr)) / 604800000 < 4) { const newWeek = Utils.addDays(bottomWeek, 7); UI.container.appendChild(UI.createWeekNode(newWeek)); bottomWeek = newWeek; }
+      while ((Utils.parseLocalDate(bottomWeek) - Utils.parseLocalDate(centerWeekStr)) / 604800000 < 4) { const newWeek = Utils.addDays(bottomWeek, 7); UI.container.appendChild(UI.createWeekNode(newWeek)); bottomWeek = newWeek; }
       UI.updateHeader(STATE.focusedWeekStart);
     },
     jumpToAndRebuild: (targetSunday) => {
@@ -284,8 +338,13 @@
 
   window.Engine = {
     smartSetFocusWeekActiveDay: (weekStartStr) => {
-      SyncManager.flush(); const sundayDate = new Date(weekStartStr), saturdayDate = new Date(Utils.addDays(weekStartStr, 6)), todayObj = new Date(STATE.todayStr);
-      if (todayObj >= sundayDate && todayObj <= saturdayDate) { STATE.activeDate = STATE.todayStr; } 
+      SyncManager.flush();
+      const sundayDate = Utils.parseLocalDate(weekStartStr), saturdayDate = Utils.parseLocalDate(Utils.addDays(weekStartStr, 6)), todayObj = Utils.parseLocalDate(STATE.todayStr);
+      const todayDow = todayObj.getDay();
+      const todayData = STATE.daysMap[STATE.todayStr] || {};
+      const todayShifts = Utils.normalizeShifts(todayData.shifts);
+      const isTodaySelectable = (todayObj >= sundayDate && todayObj <= saturdayDate && todayDow >= 1 && todayDow <= 6 && STATE.todayStr >= CONFIG.SYSTEM_START_DATE && !todayData.isFullDayHoliday && !(todayDow === 6 && !STATE.unlockedSaturdays.has(STATE.todayStr) && todayShifts.length === 0));
+      if (isTodaySelectable) { STATE.activeDate = STATE.todayStr; }
       else { STATE.activeDate = null; for (let i = 1; i <= 6; i++) { const dStr = Utils.addDays(weekStartStr, i); if (dStr < CONFIG.SYSTEM_START_DATE) continue; const dayData = STATE.daysMap[dStr] || {}; if (dayData.isFullDayHoliday) continue; const shifts = Utils.normalizeShifts(dayData.shifts); if (i === 6 && !STATE.unlockedSaturdays.has(dStr) && shifts.length === 0) continue; if (shifts.length < 6) { STATE.activeDate = dStr; break; } } }
     },
     evaluateLockState: () => {
@@ -297,18 +356,18 @@
     },
     setActiveDate: (dateStr) => { if(STATE.activeDate !== dateStr) SyncManager.flush(); STATE.activeDate = dateStr; if (STATE.inputMode === 'WAITING') STATE.inputMode = 'ACTIVE'; UI.refreshAllVisible(); },
     unlockSaturday: (e, dateStr) => { e.stopPropagation(); STATE.unlockedSaturdays.add(dateStr); STATE.activeDate = dateStr; STATE.inputMode = 'ACTIVE'; UI.refreshAllVisible(); },
-    toggleLeave: (e, dateStr, idx) => { e.stopPropagation(); Engine.setActiveDate(dateStr); if (STATE.inputMode === 'LOCKED' || STATE.inputMode === 'WAITING') return; const shifts = STATE.daysMap[dateStr].shifts; if (shifts[idx]) { shifts[idx].status = shifts[idx].status === 'LEAVE' ? 'ON' : 'LEAVE'; UI.silentRefreshDay(dateStr); SyncManager.markDirty(dateStr); } },
+    toggleLeave: (e, dateStr, idx) => { e.stopPropagation(); Engine.setActiveDate(dateStr); if (STATE.inputMode === 'LOCKED' || STATE.inputMode === 'WAITING') return; if (!STATE.daysMap[dateStr]) return; const shifts = Utils.normalizeShifts(STATE.daysMap[dateStr].shifts); STATE.daysMap[dateStr].shifts = shifts; if (shifts[idx]) { shifts[idx].status = shifts[idx].status === 'LEAVE' ? 'ON' : 'LEAVE'; UI.silentRefreshDay(dateStr); SyncManager.markDirty(dateStr); } },
     addShift: (staffCode) => {
       if (STATE.inputMode !== 'ACTIVE' || !STATE.activeDate) return; const targetDate = STATE.activeDate; if (!STATE.daysMap[targetDate]) STATE.daysMap[targetDate] = { shifts: [] }; STATE.daysMap[targetDate].shifts = Utils.normalizeShifts(STATE.daysMap[targetDate].shifts);
       if (STATE.daysMap[targetDate].shifts.some(s => s.staff === staffCode)) return; if (STATE.daysMap[targetDate].isFullDayHoliday || STATE.daysMap[targetDate].shifts.length >= 6) return;
       STATE.daysMap[targetDate].shifts.push({ staff: staffCode, status: 'ON' }); SyncManager.markDirty(targetDate);
       if (STATE.daysMap[targetDate].shifts.length === 6) {
         SyncManager.flush(); let checkDate = targetDate;
-        for(let i=0; i<6; i++) { checkDate = Utils.addDays(checkDate, 1); const dayIdx = new Date(checkDate).getDay(); if (dayIdx === 0) break; const dayData = STATE.daysMap[checkDate] || {}; if (dayData.isFullDayHoliday) continue; const shifts = Utils.normalizeShifts(dayData.shifts); if (dayIdx === 6 && !STATE.unlockedSaturdays.has(checkDate) && shifts.length === 0) continue; if (shifts.length < 6) { STATE.activeDate = checkDate; break; } }
-        Engine.evaluateLockState(); if (STATE.inputMode === 'LOCKED' && new Date(targetDate).getDay() === 5) { const nextSun = Utils.addDays(STATE.focusedWeekStart, 7); ScrollEngine.replenish(nextSun); setTimeout(() => { const node = UI.container.querySelector(`[data-week-start="${nextSun}"]`); if(node) node.scrollIntoView({behavior: 'smooth'}); }, 100); }
+        for(let i=0; i<6; i++) { checkDate = Utils.addDays(checkDate, 1); const dayIdx = Utils.parseLocalDate(checkDate).getDay(); if (dayIdx === 0) break; const dayData = STATE.daysMap[checkDate] || {}; if (dayData.isFullDayHoliday) continue; const shifts = Utils.normalizeShifts(dayData.shifts); if (dayIdx === 6 && !STATE.unlockedSaturdays.has(checkDate) && shifts.length === 0) continue; if (shifts.length < 6) { STATE.activeDate = checkDate; break; } }
+        Engine.evaluateLockState(); if (STATE.inputMode === 'LOCKED' && Utils.parseLocalDate(targetDate).getDay() === 5) { const nextSun = Utils.addDays(STATE.focusedWeekStart, 7); ScrollEngine.replenish(nextSun); setTimeout(() => { const node = UI.container.querySelector(`[data-week-start="${nextSun}"]`); if(node) node.scrollIntoView({behavior: 'smooth'}); }, 100); }
       } else { UI.refreshAllVisible(); }
     },
-    backspace: () => { if (STATE.inputMode !== 'ACTIVE' || !STATE.activeDate) return; const shifts = STATE.daysMap[STATE.activeDate]?.shifts; if (shifts && shifts.length > 0) { shifts.pop(); SyncManager.markDirty(STATE.activeDate); Engine.evaluateLockState(); } },
+    backspace: () => { if (STATE.inputMode !== 'ACTIVE' || !STATE.activeDate || !STATE.daysMap[STATE.activeDate]) return; const shifts = Utils.normalizeShifts(STATE.daysMap[STATE.activeDate].shifts); STATE.daysMap[STATE.activeDate].shifts = shifts; if (shifts.length > 0) { shifts.pop(); SyncManager.markDirty(STATE.activeDate); Engine.evaluateLockState(); } },
     setAllOff: () => { if (STATE.inputMode !== 'ACTIVE' || !STATE.activeDate) return; const td = STATE.activeDate, dayData = STATE.daysMap[td] || {}; STATE.daysMap[td] = dayData.isFullDayHoliday ? { isFullDayHoliday: false, shifts: [] } : { isFullDayHoliday: true, shifts: [] }; SyncManager.markDirty(td); SyncManager.flush(); Engine.evaluateLockState(); }
   };
 
@@ -316,7 +375,7 @@
     modal: document.getElementById('modal-calendar'), grid: document.getElementById('cal-grid'), title: document.getElementById('cal-month-title'),
     render: () => {
       const year = STATE.calRenderMonth.getFullYear(), month = STATE.calRenderMonth.getMonth(); CalendarManager.title.innerText = `${year}年 ${month + 1}月`; CalendarManager.grid.innerHTML = '';
-      const sysStartObj = new Date(CONFIG.SYSTEM_START_DATE), isStartMonth = (year === sysStartObj.getFullYear() && month === sysStartObj.getMonth()); document.getElementById('cal-prev').className = isStartMonth ? "w-10 h-10 rounded-full bg-gray-50 text-gray-400 font-bold flex items-center justify-center text-lg opacity-40 pointer-events-none" : "w-10 h-10 rounded-full bg-gray-50 text-gray-600 font-bold flex items-center justify-center text-lg active:bg-gray-200";
+      const sysStartObj = Utils.parseLocalDate(CONFIG.SYSTEM_START_DATE), isStartMonth = (year === sysStartObj.getFullYear() && month === sysStartObj.getMonth()); document.getElementById('cal-prev').className = isStartMonth ? "w-10 h-10 rounded-full bg-gray-50 text-gray-400 font-bold flex items-center justify-center text-lg opacity-40 pointer-events-none" : "w-10 h-10 rounded-full bg-gray-50 text-gray-600 font-bold flex items-center justify-center text-lg active:bg-gray-200";
       const firstDay = new Date(year, month, 1).getDay(), daysInMonth = new Date(year, month + 1, 0).getDate(); for (let i = 0; i < firstDay; i++) CalendarManager.grid.innerHTML += `<div></div>`;
       for (let day = 1; day <= daysInMonth; day++) {
         const dStr = Utils.formatDate(new Date(year, month, day)), dayOfWeek = new Date(year, month, day).getDay(); const dayData = STATE.daysMap[dStr] || { isFullDayHoliday: false, shifts: [] };
@@ -328,19 +387,39 @@
       }
     },
     jumpTo: (dateStr) => { ScrollEngine.jumpToAndRebuild(Utils.getSunday(dateStr)); CalendarManager.modal.classList.add('hidden'); CalendarManager.modal.classList.remove('flex', 'modal-enter'); },
-    init: () => { window.CalendarManager = CalendarManager; document.getElementById('btn-open-calendar').addEventListener('click', () => { STATE.calRenderMonth = STATE.focusedWeekStart ? new Date(STATE.focusedWeekStart) : new Date(); CalendarManager.render(); CalendarManager.modal.classList.remove('hidden'); CalendarManager.modal.classList.add('flex', 'modal-enter'); }); document.getElementById('close-calendar').addEventListener('click', () => { CalendarManager.modal.classList.add('hidden'); CalendarManager.modal.classList.remove('flex', 'modal-enter'); }); document.getElementById('cal-prev').addEventListener('click', () => { STATE.calRenderMonth.setMonth(STATE.calRenderMonth.getMonth() - 1); CalendarManager.render(); }); document.getElementById('cal-next').addEventListener('click', () => { STATE.calRenderMonth.setMonth(STATE.calRenderMonth.getMonth() + 1); CalendarManager.render(); }); }
+    init: () => { window.CalendarManager = CalendarManager; document.getElementById('btn-open-calendar').addEventListener('click', () => { const base = STATE.focusedWeekStart ? Utils.parseLocalDate(STATE.focusedWeekStart) : new Date(); STATE.calRenderMonth = new Date(base.getFullYear(), base.getMonth(), 1); CalendarManager.render(); CalendarManager.modal.classList.remove('hidden'); CalendarManager.modal.classList.add('flex', 'modal-enter'); }); document.getElementById('close-calendar').addEventListener('click', () => { CalendarManager.modal.classList.add('hidden'); CalendarManager.modal.classList.remove('flex', 'modal-enter'); }); document.getElementById('cal-prev').addEventListener('click', () => { STATE.calRenderMonth = new Date(STATE.calRenderMonth.getFullYear(), STATE.calRenderMonth.getMonth() - 1, 1); CalendarManager.render(); }); document.getElementById('cal-next').addEventListener('click', () => { STATE.calRenderMonth = new Date(STATE.calRenderMonth.getFullYear(), STATE.calRenderMonth.getMonth() + 1, 1); CalendarManager.render(); }); }
   };
 
   window.StatsEngine = {
     modal: document.getElementById('modal-stats'), latestPromptData: null,
     switchTab: (tabId) => { for(let i=0; i<=3; i++) { document.getElementById(`tab-btn-${i}`).className = (i === tabId) ? "flex-1 py-2.5 text-[13px] tab-active" : "flex-1 py-2.5 text-[13px] tab-inactive text-gray-500"; document.getElementById(`tab-content-${i}`).className = (i === tabId) ? (i===0 ? "flex flex-col gap-2.5 h-full" : "block space-y-3") : "hidden space-y-3"; } },
+    refreshYearOptions: () => {
+      const sel = document.getElementById('stats-year-filter');
+      const startYear = Utils.parseLocalDate(CONFIG.SYSTEM_START_DATE).getFullYear();
+      const currYear = new Date().getFullYear();
+      let maxDataYear = currYear;
+      Object.keys(STATE.daysMap).forEach(k => {
+        if (/^\d{4}-\d{2}-\d{2}$/.test(k)) {
+          const y = parseInt(k.slice(0, 4), 10);
+          if (y > maxDataYear) maxDataYear = y;
+        }
+      });
+      const prevVal = sel.value || STATE.statsYear;
+      sel.innerHTML = '';
+      for (let y = maxDataYear; y >= startYear; y--) sel.innerHTML += `<option value="${y}">${y}年</option>`;
+      sel.innerHTML += `<option value="ALL">全部</option>`;
+      STATE.statsYear = (prevVal && (prevVal === 'ALL' || (parseInt(prevVal, 10) >= startYear && parseInt(prevVal, 10) <= maxDataYear))) ? prevVal : String(currYear);
+      sel.value = STATE.statsYear;
+    },
     calculate: () => {
-      const staffStats = {}; CONFIG.STAFF_LIST.forEach(s => staffStats[s] = { sum: 0, count: 0, leaveCount: 0, hits: { good: 0, mid: 0, bad: 0 } }); let baseSum = 0, baseCount = 0; const validDateKeys = Object.keys(STATE.daysMap).filter(k => /^\d{4}-\d{2}-\d{2}$/.test(k)).sort(); const sysStart = new Date(CONFIG.SYSTEM_START_DATE); let filterStart = sysStart; let maxDateStr = (validDateKeys.length > 0) ? validDateKeys[validDateKeys.length - 1] : STATE.todayStr; let filterEnd = new Date(maxDateStr); if (isNaN(filterEnd.getTime())) filterEnd = new Date(STATE.todayStr);
-      if (STATE.statsYear !== 'ALL') { const y = parseInt(STATE.statsYear); filterStart = new Date(Math.max(sysStart.getTime(), new Date(y, 0, 1).getTime())); filterEnd = new Date(Math.min(filterEnd.getTime(), new Date(y, 11, 31).getTime())); }
+      STATE.todayStr = Utils.formatDate(new Date());
+      StatsEngine.refreshYearOptions();
+      const staffStats = {}; CONFIG.STAFF_LIST.forEach(s => staffStats[s] = { sum: 0, count: 0, leaveCount: 0, hits: { good: 0, mid: 0, bad: 0 } }); let baseSum = 0, baseCount = 0; const validDateKeys = Object.keys(STATE.daysMap).filter(k => /^\d{4}-\d{2}-\d{2}$/.test(k)).sort(); const sysStart = Utils.parseLocalDate(CONFIG.SYSTEM_START_DATE); let filterStart = sysStart; let maxDateStr = (validDateKeys.length > 0) ? validDateKeys[validDateKeys.length - 1] : STATE.todayStr; let filterEnd = Utils.parseLocalDate(maxDateStr); if (isNaN(filterEnd.getTime())) filterEnd = Utils.parseLocalDate(STATE.todayStr);
+      if (STATE.statsYear !== 'ALL') { const y = parseInt(STATE.statsYear, 10); filterStart = new Date(Math.max(sysStart.getTime(), new Date(y, 0, 1).getTime())); filterEnd = new Date(Math.min(filterEnd.getTime(), new Date(y, 11, 31).getTime())); }
       if (filterEnd < filterStart) filterEnd = new Date(filterStart);
       let curD = new Date(filterStart), promptJSON = {};
       while(curD <= filterEnd) {
-        const dStr = Utils.formatDate(curD); curD.setDate(curD.getDate() + 1); const dayData = STATE.daysMap[dStr]; if(!dayData || dayData.isFullDayHoliday) continue; const shifts = Utils.normalizeShifts(dayData.shifts); if(shifts.length === 0) continue; promptJSON[dStr] = shifts.map(s => s.status === 'LEAVE' ? s.staff + '(休假)' : s.staff); const dObj = new Date(dStr), isWeekend = (dObj.getDay() === 0 || dObj.getDay() === 6); const activeCount = shifts.filter(s => s.status !== 'LEAVE').length; let activeIdx = 0;
+        const dStr = Utils.formatDate(curD); curD.setDate(curD.getDate() + 1); const dayData = STATE.daysMap[dStr]; if(!dayData || dayData.isFullDayHoliday) continue; const shifts = Utils.normalizeShifts(dayData.shifts); if(shifts.length === 0) continue; promptJSON[dStr] = shifts.map(s => s.status === 'LEAVE' ? s.staff + '(休假)' : s.staff); const dObj = Utils.parseLocalDate(dStr), isWeekend = (dObj.getDay() === 0 || dObj.getDay() === 6); const activeCount = shifts.filter(s => s.status !== 'LEAVE').length; let activeIdx = 0;
         shifts.forEach((shift) => { if(!staffStats[shift.staff]) return; if (shift.status === 'LEAVE') { staffStats[shift.staff].leaveCount++; } else if (!isWeekend) { const shiftScore = (6 - activeCount + 1) + activeIdx; staffStats[shift.staff].sum += shiftScore; staffStats[shift.staff].count++; baseSum += shiftScore; baseCount++; if (shiftScore <= 2) staffStats[shift.staff].hits.good++; else if (shiftScore <= 4) staffStats[shift.staff].hits.mid++; else staffStats[shift.staff].hits.bad++; activeIdx++; } });
       }
       const globalAvg = baseCount > 0 ? (baseSum / baseCount) : 0; let pnls = [], maxAbsPnl = 0.1; 
@@ -369,12 +448,31 @@
       });
     },
     init: () => {
-      const sel = document.getElementById('stats-year-filter'), startYear = new Date(CONFIG.SYSTEM_START_DATE).getFullYear(), currYear = new Date().getFullYear(); for (let y = currYear; y >= startYear; y--) sel.innerHTML += `<option value="${y}">${y}年</option>`; sel.innerHTML += `<option value="ALL">全部</option>`; STATE.statsYear = currYear.toString(); sel.value = STATE.statsYear;
+      StatsEngine.refreshYearOptions();
+      const sel = document.getElementById('stats-year-filter');
       sel.addEventListener('change', (e) => { STATE.statsYear = e.target.value; StatsEngine.calculate(); }); document.getElementById('btn-stats').addEventListener('click', () => { StatsEngine.switchTab(0); StatsEngine.calculate(); StatsEngine.modal.classList.remove('hidden'); StatsEngine.modal.classList.add('flex', 'modal-enter'); }); document.getElementById('close-stats').addEventListener('click', () => { StatsEngine.modal.classList.add('hidden'); StatsEngine.modal.classList.remove('flex', 'modal-enter'); });
       const btnCopy = document.getElementById('btn-copy-prompt');
       btnCopy.addEventListener('click', () => {
         if(!StatsEngine.latestPromptData) return; const d = StatsEngine.latestPromptData; let stat1 = `動態基準均位: ${d.globalAvg}\n` + CONFIG.STAFF_LIST.map(s => `${s}: 均位 ${d.staffStats[s].count > 0 ? d.staffStats[s].avg.toFixed(2) : '0'} (休假 ${d.staffStats[s].leaveCount}日)`).join('\n'); let stat2 = CONFIG.STAFF_LIST.map(s => `${s}: ${d.staffStats[s].count > 0 ? (d.staffStats[s].pnl > 0 ? '+' : '') + d.staffStats[s].pnl.toFixed(2) : '0'}`).join('\n'); let stat3 = CONFIG.STAFF_LIST.map(s => { const h = d.staffStats[s].hits, t = h.good + h.mid + h.bad; return `${s}: 靚 ${t>0?Math.round((h.good/t)*100):0}% | 平 ${t>0?Math.round((h.mid/t)*100):0}% | 差 ${t>0?Math.round((h.bad/t)*100):0}%`; }).join('\n'); const finalPrompt = CONFIG.DEFAULT_PROMPT.replace('{{DATE_RANGE}}', d.dateRange).replace('{{STATISTICS}}', stat1).replace('{{STATS_PNL}}', stat2).replace('{{STATS_HITRATE}}', stat3).replace('{{SCHEDULE_DATA}}', JSON.stringify(d.json, null, 2));
-        navigator.clipboard.writeText(finalPrompt).then(() => { const origHTML = btnCopy.innerHTML; btnCopy.innerHTML = '✅ 已成功複製'; btnCopy.className = btnCopy.className.replace('from-blue-600 to-indigo-600', 'from-green-500 to-emerald-600'); setTimeout(() => { btnCopy.innerHTML = origHTML; btnCopy.className = btnCopy.className.replace('from-green-500 to-emerald-600', 'from-blue-600 to-indigo-600'); }, 2000); });
+        const showCopied = () => { const origHTML = btnCopy.innerHTML; btnCopy.innerHTML = '✅ 已成功複製'; btnCopy.className = btnCopy.className.replace('from-blue-600 to-indigo-600', 'from-green-500 to-emerald-600'); setTimeout(() => { btnCopy.innerHTML = origHTML; btnCopy.className = btnCopy.className.replace('from-green-500 to-emerald-600', 'from-blue-600 to-indigo-600'); }, 2000); };
+        const fallbackCopy = () => {
+          try {
+            const ta = document.createElement('textarea');
+            ta.value = finalPrompt;
+            ta.style.cssText = 'position:fixed;top:0;left:-9999px;font-size:16px;';
+            ta.setAttribute('readonly', '');
+            document.body.appendChild(ta);
+            ta.select(); ta.setSelectionRange(0, finalPrompt.length);
+            const ok = document.execCommand('copy');
+            document.body.removeChild(ta);
+            if (ok) showCopied(); else alert('複製失敗，請手動複製。');
+          } catch (e) { alert('複製失敗，請手動複製。'); }
+        };
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(finalPrompt).then(showCopied).catch(fallbackCopy);
+        } else {
+          fallbackCopy();
+        }
       });
     }
   };
@@ -400,8 +498,11 @@
       document.getElementById('conn-status').innerText = '🟢 已連線';
       document.getElementById('conn-status').className = 'bg-green-50 text-green-600 px-1.5 py-0.5 rounded border border-green-200 text-[10px] font-bold';
 
-      const safeCenterSunday = Math.max(new Date(MIN_SUNDAY), new Date(Utils.getSunday(STATE.todayStr)));
-      ScrollEngine.jumpToAndRebuild(Utils.formatDate(new Date(safeCenterSunday)));
+      SyncManager.attachRealtimeListeners();
+
+      const todaySun = Utils.getSunday(STATE.todayStr);
+      const safeCenterSunday = todaySun > MIN_SUNDAY ? todaySun : MIN_SUNDAY;
+      ScrollEngine.jumpToAndRebuild(safeCenterSunday);
     }
   };
 
@@ -422,8 +523,18 @@
     CONFIG.STAFF_LIST.forEach(staff => { const btn = document.createElement('button'); btn.className = 'w-full h-full bg-blue-50 border border-blue-200 text-blue-700 text-2xl font-extrabold rounded-xl shadow-sm active:bg-blue-200 transition-colors flex items-center justify-center'; btn.textContent = staff; document.getElementById('staff-keys').appendChild(btn); });
     SettingsManager.init(); StatsEngine.init(); CalendarManager.init(); SyncManager.initFirebase(); ScrollEngine.init();
 
-    // 保底神技一：離場/縮小/關閉時無條件即時推上雲端
-    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') SyncManager.flush(); });
+    // 保底神技一：離場/縮小/關閉時無條件即時推上雲端；切返嚟自動檢查跨日
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') {
+        SyncManager.flush();
+      } else {
+        const freshToday = Utils.formatDate(new Date());
+        if (freshToday !== STATE.todayStr) {
+          STATE.todayStr = freshToday;
+          UI.refreshAllVisible();
+        }
+      }
+    });
 
     LoginManager.input.addEventListener('keyup', (e) => { if (e.key === 'Enter') LoginManager.btn.click(); });
     LoginManager.btn.addEventListener('click', async () => {
@@ -446,9 +557,28 @@
     document.getElementById('btn-backspace').addEventListener('click', Engine.backspace); document.getElementById('btn-alloff').addEventListener('click', Engine.setAllOff);
     document.getElementById('lock-overlay').addEventListener('click', () => { if (STATE.inputMode === 'LOCKED') { STATE.inputMode = STATE.activeDate ? 'ACTIVE' : 'WAITING'; UI.refreshAllVisible(); } });
     document.getElementById('btn-manual-lock').addEventListener('click', () => { STATE.inputMode = 'LOCKED'; UI.refreshAllVisible(); });
-    document.getElementById('btn-clear-active').addEventListener('click', () => { if (STATE.activeDate) { STATE.daysMap[STATE.activeDate] = { isFullDayHoliday: false, shifts: [] }; STATE.unlockedSaturdays.delete(STATE.activeDate); SyncManager.markDirty(STATE.activeDate); SyncManager.flush(); Engine.evaluateLockState(); } });
-    document.getElementById('prev-week').addEventListener('click', () => { if (STATE.focusedWeekStart <= MIN_SUNDAY) return; const target = Utils.addDays(STATE.focusedWeekStart, -7); const node = UI.container.querySelector(`[data-week-start="${target}"]`); if (node) node.scrollIntoView({behavior: 'smooth'}); });
-    document.getElementById('next-week').addEventListener('click', () => { const target = Utils.addDays(STATE.focusedWeekStart, 7); const node = UI.container.querySelector(`[data-week-start="${target}"]`); if (node) node.scrollIntoView({behavior: 'smooth'}); });
+    document.getElementById('btn-clear-active').addEventListener('click', () => {
+      if (!STATE.activeDate) return;
+      if (!confirm(`確定要清空 ${STATE.activeDate} 的更表嗎？`)) return;
+      STATE.daysMap[STATE.activeDate] = { isFullDayHoliday: false, shifts: [] };
+      STATE.unlockedSaturdays.delete(STATE.activeDate);
+      SyncManager.markDirty(STATE.activeDate);
+      SyncManager.flush();
+      Engine.evaluateLockState();
+    });
+    document.getElementById('prev-week').addEventListener('click', () => {
+      if (STATE.focusedWeekStart <= MIN_SUNDAY) return;
+      const target = Utils.addDays(STATE.focusedWeekStart, -7);
+      ScrollEngine.replenish(target);
+      const node = UI.container.querySelector(`[data-week-start="${target}"]`);
+      if (node) node.scrollIntoView({ behavior: 'smooth' });
+    });
+    document.getElementById('next-week').addEventListener('click', () => {
+      const target = Utils.addDays(STATE.focusedWeekStart, 7);
+      ScrollEngine.replenish(target);
+      const node = UI.container.querySelector(`[data-week-start="${target}"]`);
+      if (node) node.scrollIntoView({ behavior: 'smooth' });
+    });
 
     // 啟動時自動檢查登入狀態
     LoginManager.checkAutoLogin();
