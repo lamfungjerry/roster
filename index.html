@@ -481,10 +481,16 @@
     modal: document.getElementById('modal-login'), input: document.getElementById('input-pwd'), btn: document.getElementById('btn-login'), error: document.getElementById('login-error'),
     checkAutoLogin: async () => {
       const savedPwd = localStorage.getItem('vault_password');
+      const familyPin = localStorage.getItem('family_gas_pin_v1');
       if (savedPwd) {
-        try { await LoginManager.performLogin(savedPwd); } 
-        catch (e) { localStorage.removeItem('vault_password'); LoginManager.show(); }
-      } else { LoginManager.show(); }
+        try { await LoginManager.performLogin(savedPwd); return; }
+        catch (e) { localStorage.removeItem('vault_password'); }
+      }
+      if (familyPin && familyPin !== savedPwd) {
+        try { await LoginManager.performLogin(familyPin); return; }
+        catch (e) {}
+      }
+      LoginManager.show();
     },
     show: () => { LoginManager.modal.classList.remove('hidden'); LoginManager.modal.classList.add('flex', 'modal-enter'); document.getElementById('conn-status').innerText = '🔒 尚未登入'; document.getElementById('conn-status').className = 'bg-yellow-50 text-yellow-600 px-1.5 py-0.5 rounded border border-yellow-200 text-[10px] font-bold'; },
     performLogin: async (pwd) => {
